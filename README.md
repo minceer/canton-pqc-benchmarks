@@ -12,23 +12,23 @@ This repository provides reproducible benchmarks and operational tests for **ML-
 ---
 
 ## Test Environment
+- **Topology & Process Model:** All four Canton nodes (`sequencer1`, `mediator1`, `participant1`, `participant2`) and the concurrent console load client share **one JVM (`-Xmx3g`) on a 6 vCPU Linux VM** (11 GB RAM).
 - **Canton:** `canton-open-source-3.8.1` (`storage.type = memory`, `sequencer.type = BFT`)
-- **JVM / Crypto Provider:** OpenJDK `21.0.13.1` (`-Xmx3g`), Canton-bundled Bouncy Castle `1.87` (`bcprov-jdk18on`)
-- **Host:** 6 vCPU Linux VM, 11 GB RAM
+- **JVM / Crypto Provider:** OpenJDK `21.0.13.1`, Canton-bundled Bouncy Castle `1.87` (`bcprov-jdk18on`)
 
 ---
 
-## 1. Concurrent Canton Load & Enforced Traffic-Control Benchmark (3 Alternating Runs × 1,008 tx)
+## 1. Concurrent Canton Ping & Enforced Traffic-Control Benchmark (3 Alternating Runs × 1,008 pings)
 
-- **Workload per run:** `10` sequential warmup pings + **`16` concurrent workers × `63` pings = `1,008` tx/run** (`3,024` tx per algorithm, `6,048` tx total).
+- **Workload per run:** `10` sequential warmup pings + **`16` concurrent workers × `63` pings = `1,008` pings/run** (`3,024` pings per algorithm, `6,048` pings total), with all four nodes and the load client sharing one JVM on 6 vCPU.
 - **Run order (alternating to remove host/cache/thermal order bias):**
   - `run1`: `ed25519` → `mldsa65`
   - `run2`: `mldsa65` → `ed25519`
   - `run3`: `ed25519` → `mldsa65`
-- **Traffic Control:** Enabled via `TrafficControlParameters(maxBaseTrafficAmount = 0, readVsWriteScalingFactor = 200, enforceRateLimiting = true, baseEventCost = 0, freeConfirmationResponses = false)` with a 1 GB test balance per member so every byte of traffic cost is metered in `extraTrafficConsumed`.
+- **Traffic Control:** Enabled via `TrafficControlParameters(maxBaseTrafficAmount = 0, readVsWriteScalingFactor = 200, enforceRateLimiting = true, baseEventCost = 0, freeConfirmationResponses = false)` with a 1 GB test balance per member, reporting **traffic cost as metered under these test parameters (not MainNet parameters)** in `extraTrafficConsumed`.
 
 ### Per-Run Results (`scripts/01_benchmark.canton`)
-| Suite | Run (Order) | OK / Attempted | Failed | Timed-Out | Elapsed (s) | Throughput (tx/s) | Avg (ms) | p50 (ms) | p95 (ms) | p99 (ms) | Max (ms) | Total Traffic (B/tx) | `p1` (B/tx) | `p2` (B/tx) | `mediator1` (B/tx) |
+| Suite | Run (Order) | OK / Attempted | Failed | Timed-Out | Elapsed (s) | Throughput (pings/s) | Avg (ms) | p50 (ms) | p95 (ms) | p99 (ms) | Max (ms) | Total Traffic (B/ping) | `p1` (B/ping) | `p2` (B/ping) | `mediator1` (B/ping) |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
 | **Ed25519** | `run1` (1st) | 1,008 / 1,008 | 0 | 0 | 98.18 | 10.27 | 1,539.9 | 1,415 | 2,406 | 2,758 | 3,040 | 7,522.4 | 3,476.9 | 3,741.5 | 304.0 |
 | **Ed25519** | `run2` (2nd) | 1,008 / 1,008 | 0 | 0 | 98.58 | 10.22 | 1,516.4 | 1,433 | 2,249 | 2,727 | 3,064 | 7,522.0 | 3,476.7 | 3,741.3 | 304.0 |
@@ -39,9 +39,10 @@ This repository provides reproducible benchmarks and operational tests for **ML-
 | **ML-DSA-65** | `run3` (2nd) | 1,008 / 1,008 | 0 | 0 | 112.80 | 8.94 | 1,765.7 | 1,653 | 2,717 | 3,194 | 3,304 | 20,898.1 | 10,164.8 | 10,429.3 | 304.0 |
 | **ML-DSA-65** | **3-Run Mean** | **3,024 / 3,024** | **0** | **0** | **115.00** | **8.77** | **1,803.2** | **1,691** | **2,828** | **3,423** | **3,646** | **20,898.5** | **10,164.9** | **10,429.5** | **304.0** |
 
-### Key Takeaways (Concurrent + Traffic Metering)
-- **Traffic cost per transaction (`B/tx`):** ML-DSA-65 consumed **20,898.5 B/tx** vs. **7,522.6 B/tx** for Ed25519 — a deterministic **2.78×** total byte-weighted traffic increase (**+13,375.9 B/tx**). Participant traffic rose **2.92×** on `participant1` (`3,477.0 → 10,164.9 B/tx`) and **2.79×** on `participant2` (`3,741.6 → 10,429.5 B/tx`), while `mediator1` remained unchanged at `304.0 B/tx`.
-- **Concurrent throughput & latency:** Under 16 concurrent workers across all 3 alternating runs, ML-DSA-65 reduced throughput by **13.2%** (`10.10 → 8.77 tx/s`) and increased median/p95/p99 latency by **+16.8% / +18.3% / +18.2%** (`0` failures and `0` timeouts across all 6,048 transactions).
+### Key Takeaways (Concurrent Ping & Traffic Metering)
+- **Traffic cost per ping (`B/ping`, metered under these test parameters — not MainNet parameters):** ML-DSA-65 metered **20,898.5 B/ping** vs. **7,522.6 B/ping** for Ed25519 — a **2.78×** total metered traffic increase (**+13,375.9 B/ping**). Participant traffic rose **2.92×** on `participant1` (`3,477.0 → 10,164.9 B/ping`) and **2.79×** on `participant2` (`3,741.6 → 10,429.5 B/ping`).
+- **Unexplained mediator metric:** `mediator1` metered traffic remained flat at **`304.0 B/ping`** across both `Ed25519` and `ML-DSA-65`; why mediator traffic did not increase under `ML-DSA-65` is **not yet explained** and remains an open item to investigate.
+- **Concurrent throughput & latency:** Under 16 concurrent workers across all 3 alternating runs (all nodes and load client sharing one JVM on 6 vCPU), ML-DSA-65 reduced ping throughput by **13.2%** (`10.10 → 8.77 pings/s`) and increased p50/p95/p99 latency by **+16.8% / +18.3% / +18.2%** (`0` failures and `0` timeouts across all 6,048 pings).
 - Raw CSVs & summaries: `results/benchmark_{ed25519,mldsa65}_run{1,2,3}.csv` and `results/summary_{ed25519,mldsa65}_run{1,2,3}.txt`.
 
 ---
@@ -107,15 +108,18 @@ Full transcript: `results/rotation_output.txt`.
 
 ---
 
-## 4. Reproducible Operational Finding: Early `SequencerAuthentication` Key Removal (`3 / 3` Reproduced)
+## 4. Reproducible Operational Finding: Removing the Only `SequencerAuthentication` Key (`3 / 3` Reproduced)
 
-A Canton participant holds separate `Protocol` and `SequencerAuthentication` signing keys in `OwnerToKeyMapping`. If an operator adds an `ML-DSA-65` `Protocol` key and removes the legacy `EC-Curve25519` `SequencerAuthentication` key **without first adding an `ML-DSA-65` `SequencerAuthentication` key**, sequencer authentication breaks immediately.
+**Finding:** On Canton `v3.8.1`, **removing a participant's only `SequencerAuthentication` key via `owner_to_key_mappings.remove_key` is accepted without warning or error, and breaks sequencer authentication.**
 
-- **Reproducer script:** `scripts/04_seqauth_footgun_reproducer.canton`
+- **Reproducer script:** `scripts/04_seqauth_footgun_reproducer.canton` (attaches an in-process Logback `ListAppender` to `AuthenticationTokenManager` and strictly asserts on both the post-removal ping failure and the participant `FAILED_PRECONDITION` log line).
 - **Reproduction rate:** **Reproduced `3 / 3` independent runs** (`run1`, `run2`, `run3`; `0` unexpected passes).
-- **Observed failure in all 3 runs:**
-  - Subsequent ping fails within 10s (`Timeout: We were able to create the ping contract, but responder did not respond in time`, `CommandFailure`).
-  - Participant logs emit: `AuthenticationTokenManager - Token refresh encountered error: Status{code=FAILED_PRECONDITION, description=Bad challenge request, cause=null}`.
+- **Captured participant `AuthenticationTokenManager` log lines (all 3 runs):**
+  ```text
+  run1: [2026-12-22T02:09:50.848Z] WARN com.digitalasset.canton.sequencing.authentication.grpc.AuthenticationTokenManager:participant=participant1/synchronizerAlias=Synchronizer 'da'/pool=main/connection=sequencer1-0 - Token refresh encountered error: Status{code=FAILED_PRECONDITION, description=Bad challenge request, cause=null}
+  run2: [2026-12-22T02:11:08.163Z] WARN com.digitalasset.canton.sequencing.authentication.grpc.AuthenticationTokenManager:participant=participant1/synchronizerAlias=Synchronizer 'da'/pool=main/connection=sequencer1-0 - Token refresh encountered error: Status{code=FAILED_PRECONDITION, description=Bad challenge request, cause=null}
+  run3: [2026-12-22T02:12:21.515Z] WARN com.digitalasset.canton.sequencing.authentication.grpc.AuthenticationTokenManager:participant=participant1/synchronizerAlias=Synchronizer 'da'/pool=main/connection=sequencer1-0 - Token refresh encountered error: Status{code=FAILED_PRECONDITION, description=Bad challenge request, cause=null}
+  ```
 - **Mitigation:** Always rotate both `Protocol` and `SequencerAuthentication` keys as a paired dual-key sequence (as implemented in `scripts/02_zero_downtime_rotation.canton`), and filter topology verification queries to `TopologyStoreId.Synchronizer(syncId)` to avoid stale `Authorized` store entries.
 
 Raw transcripts: `results/seqauth_footgun_run1.txt`, `results/seqauth_footgun_run2.txt`, `results/seqauth_footgun_run3.txt`.
@@ -135,13 +139,13 @@ chmod +x run-poc.sh scripts/03_lapi_blocker_reproducer.sh
 # 2. Run in-process JCE / Bouncy Castle 1.87 crypto primitive benchmark (1,500 interleaved ops/algo)
 ./run-poc.sh crypto
 
-# 3. Run 3 alternating concurrent load + enforced traffic-control runs (16 workers x 63 = 1,008 tx/run)
+# 3. Run 3 alternating concurrent ping + enforced traffic-control runs (16 workers x 63 = 1,008 pings/run)
 ./run-poc.sh benchmark
 
 # 4. Run continuous-ping OwnerToKeyMapping rotation + rollback test
 ./run-poc.sh rotation
 
-# 5. Reproduce SequencerAuthentication early-removal failure (3 independent runs)
+# 5. Reproduce SequencerAuthentication removal failure (3 runs, asserting on FAILED_PRECONDITION)
 ./run-poc.sh footgun
 ```
 
