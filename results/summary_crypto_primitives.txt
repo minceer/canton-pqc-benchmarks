@@ -1,0 +1,13 @@
+provider=BC-1.87 | jvm=21.0.13.1 | samples_per_algo=1500 | keygen_samples=100
+Ed25519 | pubkey_spki_bytes=44 | signature_bytes=64
+  keygen  (n= 100): min=   78.1us | avg=  136.7us | p50=  126.3us | p95=  229.4us | p99=  348.9us | max=   528.2us | max/min=  6.8x
+  sign    (n=1500): min=   41.2us | avg=   67.4us | p50=   62.4us | p95=  112.3us | p99=  172.3us | max=   467.8us | max/min= 11.4x
+  verify  (n=1500): min=   97.1us | avg=  139.8us | p50=  133.7us | p95=  191.9us | p99=  265.2us | max=   944.3us | max/min=  9.7x
+ECDSA-P256 | pubkey_spki_bytes=91 | signature_bytes=70
+  keygen  (n= 100): min=  240.7us | avg=  367.9us | p50=  331.5us | p95=  548.5us | p99=  630.2us | max=   728.7us | max/min=  3.0x
+  sign    (n=1500): min=  105.8us | avg=  167.6us | p50=  156.9us | p95=  233.7us | p99=  413.6us | max=  1414.8us | max/min= 13.4x
+  verify  (n=1500): min=  110.8us | avg=  180.0us | p50=  168.5us | p95=  252.8us | p99=  455.2us | max=  1075.5us | max/min=  9.7x
+ML-DSA-65 | pubkey_spki_bytes=1974 | signature_bytes=3309
+  keygen  (n= 100): min=  409.1us | avg=  577.8us | p50=  577.8us | p95=  709.0us | p99=  758.2us | max=   770.7us | max/min=  1.9x
+  sign    (n=1500): min=  302.3us | avg= 1012.7us | p50=  794.6us | p95= 2296.3us | p99= 3312.5us | max= 39706.8us | max/min=131.3x
+  verify  (n=1500): min=  195.1us | avg=  274.7us | p50=  263.0us | p95=  353.6us | p99=  479.2us | max=  1422.7us | max/min=  7.3x

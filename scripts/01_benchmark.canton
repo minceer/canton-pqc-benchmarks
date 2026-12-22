@@ -1,119 +1,246 @@
-// Canton v3.8.0 Benchmark Script (Ed25519 vs ML-DSA-65)
-// Invoked via: canton -c configs/<suite>.conf --bootstrap scripts/01_benchmark.canton --no-tty
+// Canton v3.8.1 Concurrent Load & Enforced Traffic-Control Metering Benchmark (Ed25519 vs ML-DSA-65)
+// Enables TrafficControlParameters (maxBaseTrafficAmount=0, enforceRateLimiting=true,
+// freeConfirmationResponses=false) with 1 GB test balance per member so EVERY byte of traffic cost
+// is metered accurately in extraTrafficConsumed for participant1, participant2, and mediator1.
+// Runs concurrent worker threads inside an isolated class (avoiding Ammonite <clinit> lock).
 
 import java.io.{File, PrintWriter}
 import java.nio.file.{Files, Paths}
 import java.time.Instant
+import java.util.concurrent.{ConcurrentLinkedQueue, CountDownLatch, Executors}
+import java.util.concurrent.atomic.AtomicInteger
+import com.digitalasset.canton.admin.api.client.data.TrafficControlParameters
+import com.digitalasset.canton.config.PositiveFiniteDuration
+import com.digitalasset.canton.config.RequireTypes.{NonNegativeLong, PositiveInt}
+import com.digitalasset.canton.console.{LocalMediatorReference, LocalParticipantReference, LocalSequencerReference}
+import com.digitalasset.canton.crypto.SigningPublicKey
+import com.digitalasset.canton.topology.admin.grpc.TopologyStoreId
+
+case class PingRecord(workerId: Int, seq: Int, latencyMs: Long, tsUtc: String, status: String, err: String)
+
+class ConcurrentTrafficBenchRunner(
+    p1: LocalParticipantReference,
+    p2: LocalParticipantReference,
+    seq1: LocalSequencerReference,
+    med1: LocalMediatorReference,
+    suiteName: String,
+    runId: String,
+    warmupCount: Int,
+    workers: Int,
+    pingsPerWorker: Int,
+    outDir: String,
+) {
+  def run(): Unit = {
+    val totalPings = workers * pingsPerWorker
+    val syncId = p1.synchronizers.list_connected().head.synchronizerId
+    val syncStore = TopologyStoreId.Synchronizer(syncId)
+
+    val p1Mappings = p1.topology.owner_to_key_mappings.list(
+      store = Some(syncStore),
+      filterKeyOwnerUid = p1.id.uid.toProtoPrimitive,
+    )
+    val activeSigningSpecs = p1Mappings
+      .flatMap(_.item.keys)
+      .collect { case k: SigningPublicKey => k }
+      .distinctBy(_.fingerprint)
+      .map { k =>
+        val usages = k.usage.map(_.toString).mkString("+")
+        s"${k.keySpec.name}[$usages](${k.fingerprint.unwrap.take(12)}, ${k.toProtoV30.map(_.publicKey.size).getOrElse(-1)}B)"
+      }
+    println(s"[BENCH][$runId] participant1 active signing keys (${activeSigningSpecs.size}): ${activeSigningSpecs.mkString(", ")}")
+
+    println(s"[BENCH][$runId] Enabling TrafficControlParameters (maxBaseTrafficAmount=0, enforceRateLimiting=true, freeConfirmationResponses=false)...")
+    seq1.topology.synchronizer_parameters.propose_update(
+      synchronizerId = syncId,
+      update = _.copy(
+        trafficControl = Some(
+          TrafficControlParameters(
+            maxBaseTrafficAmount = NonNegativeLong.zero,
+            readVsWriteScalingFactor = PositiveInt.tryCreate(200),
+            maxBaseTrafficAccumulationDuration = PositiveFiniteDuration.ofMinutes(10),
+            setBalanceRequestSubmissionWindowSize = PositiveFiniteDuration.ofMinutes(5),
+            enforceRateLimiting = true,
+            baseEventCost = NonNegativeLong.zero,
+            freeConfirmationResponses = false,
+          )
+        )
+      ),
+    )
+    // 1 GB balance per member so full >=1,000 tx benchmark runs without hitting balance limits
+    Seq(p1.id, p2.id, med1.id).foreach { m =>
+      seq1.traffic_control.set_traffic_balance(
+        member = m,
+        serial = PositiveInt.tryCreate(1),
+        newBalance = NonNegativeLong.tryCreate(1000000000L),
+      )
+    }
+    Thread.sleep(2000L)
+
+    println(s"[BENCH][$runId] Running $warmupCount warmup pings...")
+    (1 to warmupCount).foreach { _ =>
+      p2.health.ping(p1)
+    }
+
+    def readTrafficConsumed(): Map[String, Long] = {
+      val st = seq1.traffic_control.traffic_state_of_members(Seq(p1.id, p2.id, med1.id))
+      st.trafficStates.map { case (member, state) =>
+        member.uid.identifier.unwrap -> state.extraTrafficConsumed.value
+      }
+    }
+
+    val trafficBefore = readTrafficConsumed()
+    println(s"[BENCH][$runId] Traffic consumed BEFORE benchmark: $trafficBefore")
+
+    val records = new ConcurrentLinkedQueue[PingRecord]()
+    val okCount = new AtomicInteger(0)
+    val failedCount = new AtomicInteger(0)
+    val timedOutCount = new AtomicInteger(0)
+    val pool = Executors.newFixedThreadPool(workers)
+    val latch = new CountDownLatch(workers)
+
+    println(s"[BENCH][$runId] Launching $workers concurrent workers ($totalPings total pings)...")
+    val suiteStartNs = System.nanoTime()
+
+    (1 to workers).foreach { w =>
+      val workerId = w
+      pool.submit(new Runnable {
+        override def run(): Unit = {
+          try {
+            var i = 1
+            while (i <= pingsPerWorker) {
+              val ts = Instant.now().toString
+              val t0 = System.nanoTime()
+              try {
+                p2.health.ping(p1)
+                val ms = (System.nanoTime() - t0) / 1000000L
+                val done = okCount.incrementAndGet()
+                records.add(PingRecord(workerId, i, ms, ts, status = "OK", err = ""))
+                if (done % 250 == 0) {
+                  println(s"[BENCH][$runId][$suiteName] progress $done/$totalPings OK")
+                }
+              } catch {
+                case ex: Throwable =>
+                  val ms = (System.nanoTime() - t0) / 1000000L
+                  val msg = Option(ex.getMessage).getOrElse(ex.getClass.getSimpleName)
+                  val isTimeout = msg.toLowerCase.contains("timeout") || msg.toLowerCase.contains("timed out")
+                  if (isTimeout) timedOutCount.incrementAndGet()
+                  else failedCount.incrementAndGet()
+                  records.add(PingRecord(workerId, i, ms, ts, status = if (isTimeout) "TIMEOUT" else "FAIL", err = msg.replace(",", ";").replace("\n", " ")))
+              }
+              i += 1
+            }
+          } finally {
+            latch.countDown()
+          }
+        }
+      })
+    }
+
+    latch.await()
+    pool.shutdown()
+    val totalSec = (System.nanoTime() - suiteStartNs) / 1e9
+
+    Thread.sleep(1500L)
+    val trafficAfter = readTrafficConsumed()
+    val trafficDelta = trafficAfter.map { case (k, v) => k -> (v - trafficBefore.getOrElse(k, 0L)) }
+    val totalTrafficDelta = trafficDelta.values.sum
+
+    val recSeq = scala.jdk.CollectionConverters.CollectionHasAsScala(records).asScala.toSeq
+    val okLatencies = recSeq.filter(_.status == "OK").map(_.latencyMs).sorted
+    def pct(p: Double): Long = {
+      if (okLatencies.isEmpty) -1L
+      else okLatencies(math.min(okLatencies.length - 1, math.max(0, math.ceil(p * okLatencies.length).toInt - 1)))
+    }
+
+    val minMs = okLatencies.headOption.getOrElse(-1L)
+    val p50Ms = pct(0.50)
+    val p95Ms = pct(0.95)
+    val p99Ms = pct(0.99)
+    val maxMs = okLatencies.lastOption.getOrElse(-1L)
+    val avgMs = if (okLatencies.nonEmpty) okLatencies.sum.toDouble / okLatencies.length else -1.0
+    val throughput = okLatencies.size.toDouble / totalSec
+    val bytesPerPingTotal = if (okLatencies.nonEmpty) totalTrafficDelta.toDouble / okLatencies.size else 0.0
+    val p1PerPing = if (okLatencies.nonEmpty) trafficDelta.getOrElse("participant1", 0L).toDouble / okLatencies.size else 0.0
+    val p2PerPing = if (okLatencies.nonEmpty) trafficDelta.getOrElse("participant2", 0L).toDouble / okLatencies.size else 0.0
+    val medPerPing = if (okLatencies.nonEmpty) trafficDelta.getOrElse("mediator1", 0L).toDouble / okLatencies.size else 0.0
+
+    println("============================================================")
+    println(s"[RESULT] Suite:            $suiteName | Run: $runId | Canton v3.8.1")
+    println(s"[RESULT] Keys:             ${activeSigningSpecs.mkString("; ")}")
+    println(s"[RESULT] Workload:         $workers workers x $pingsPerWorker = ${okLatencies.size}/$totalPings OK | failed=${failedCount.get()} | timed_out=${timedOutCount.get()} | ${f"$totalSec%.2f"}s (${f"$throughput%.2f"} tx/s)")
+    println(s"[RESULT] Latency (ms):     min=$minMs | avg=${f"$avgMs%.1f"} | p50=$p50Ms | p95=$p95Ms | p99=$p99Ms | max=$maxMs")
+    println(s"[RESULT] Traffic Delta:    total=$totalTrafficDelta (${f"$bytesPerPingTotal%.1f"} B/tx) | p1=${trafficDelta.getOrElse("participant1", 0L)} (${f"$p1PerPing%.1f"} B/tx) | p2=${trafficDelta.getOrElse("participant2", 0L)} (${f"$p2PerPing%.1f"} B/tx) | med=${trafficDelta.getOrElse("mediator1", 0L)} (${f"$medPerPing%.1f"} B/tx)")
+    println("============================================================")
+
+    Files.createDirectories(Paths.get(outDir))
+    val csvFile = new File(s"$outDir/benchmark_${suiteName}_${runId}.csv")
+    val pw = new PrintWriter(csvFile)
+    try {
+      pw.println("suite,run_id,worker_id,iteration,status,latency_ms,timestamp_utc")
+      recSeq.foreach { r =>
+        pw.println(s"$suiteName,$runId,${r.workerId},${r.seq},${r.status},${r.latencyMs},${r.tsUtc}")
+      }
+    } finally { pw.close() }
+
+    val summaryFile = new File(s"$outDir/summary_${suiteName}_${runId}.txt")
+    val spw = new PrintWriter(summaryFile)
+    try {
+      spw.println(s"canton_version=3.8.1")
+      spw.println(s"suite=$suiteName")
+      spw.println(s"run_id=$runId")
+      spw.println(s"keys=${activeSigningSpecs.mkString(";")}")
+      spw.println(s"workers=$workers")
+      spw.println(s"pings_attempted=$totalPings")
+      spw.println(s"pings_ok=${okLatencies.size}")
+      spw.println(s"pings_failed=${failedCount.get()}")
+      spw.println(s"pings_timed_out=${timedOutCount.get()}")
+      spw.println(s"total_sec=${f"$totalSec%.3f"}")
+      spw.println(s"concurrent_tx_per_sec=${f"$throughput%.3f"}")
+      spw.println(s"min_ms=$minMs")
+      spw.println(s"avg_ms=${f"$avgMs%.2f"}")
+      spw.println(s"p50_ms=$p50Ms")
+      spw.println(s"p95_ms=$p95Ms")
+      spw.println(s"p99_ms=$p99Ms")
+      spw.println(s"max_ms=$maxMs")
+      spw.println(s"traffic_delta_total_bytes=$totalTrafficDelta")
+      spw.println(s"traffic_per_tx_total_bytes=${f"$bytesPerPingTotal%.1f"}")
+      spw.println(s"traffic_per_tx_participant1_bytes=${f"$p1PerPing%.1f"}")
+      spw.println(s"traffic_per_tx_participant2_bytes=${f"$p2PerPing%.1f"}")
+      spw.println(s"traffic_per_tx_mediator1_bytes=${f"$medPerPing%.1f"}")
+    } finally { spw.close() }
+
+    println(s"[BENCH][$runId] Saved CSV to ${csvFile.getPath}")
+  }
+}
 
 val suiteName = sys.env.getOrElse("BENCH_SUITE", "unknown")
-val warmupCount = sys.env.getOrElse("WARMUP_PINGS", "5").toInt
-val benchCount = sys.env.getOrElse("BENCH_PINGS", "30").toInt
+val runId = sys.env.getOrElse("BENCH_RUN_ID", "run1")
+val warmupCount = sys.env.getOrElse("WARMUP_PINGS", "10").toInt
+val workers = sys.env.getOrElse("BENCH_WORKERS", "16").toInt
+val pingsPerWorker = sys.env.getOrElse("BENCH_PINGS_PER_WORKER", "63").toInt
 val outDir = sys.env.getOrElse("BENCH_OUT_DIR", "results")
 
-println(s"============================================================")
-println(s"[BENCH] Starting Canton v3.8.0 suite=$suiteName (warmup=$warmupCount, pings=$benchCount)")
-println(s"============================================================")
+println("============================================================")
+println(s"[BENCH] Canton v3.8.1 suite=$suiteName run=$runId | warmup=$warmupCount | concurrent=$workers workers x $pingsPerWorker = ${workers * pingsPerWorker} tx")
+println("============================================================")
 
 nodes.local.start()
 bootstrap.synchronizer_local()
-
 participant1.synchronizers.connect_local(sequencer1, alias = "da")
 participant2.synchronizers.connect("da", "http://localhost:5001")
+utils.retry_until_true { participant1.synchronizers.active("da") && participant2.synchronizers.active("da") }
 
-utils.retry_until_true {
-  participant1.synchronizers.active("da") && participant2.synchronizers.active("da")
-}
+new ConcurrentTrafficBenchRunner(
+  participant1,
+  participant2,
+  sequencer1,
+  mediator1,
+  suiteName,
+  runId,
+  warmupCount,
+  workers,
+  pingsPerWorker,
+  outDir,
+).run()
 
-// Inspect active participant1 signing keys
-val p1Mappings = participant1.topology.owner_to_key_mappings.list(
-  filterKeyOwnerUid = participant1.id.uid.toProtoPrimitive
-)
-val activeSigningSpecs = p1Mappings.flatMap(_.item.keys).collect {
-  case k: com.digitalasset.canton.crypto.SigningPublicKey =>
-    s"${k.keySpec.name}(${k.fingerprint.unwrap.take(12)}, ${k.toProtoV30.map(_.publicKey.size).getOrElse(-1)}B)"
-}
-println(s"[BENCH] participant1 active signing keys: ${activeSigningSpecs.mkString(", ")}")
-
-// Warmup phase
-println(s"[BENCH] Running $warmupCount warmup pings...")
-(1 to warmupCount).foreach { i =>
-  participant2.health.ping(participant1)
-}
-
-// Timed benchmark phase
-println(s"[BENCH] Running $benchCount timed pings...")
-val latenciesMs = scala.collection.mutable.ArrayBuffer.empty[Long]
-val suiteStartNs = System.nanoTime()
-
-(1 to benchCount).foreach { i =>
-  val t0 = System.nanoTime()
-  participant2.health.ping(participant1)
-  val dtMs = (System.nanoTime() - t0) / 1000000L
-  latenciesMs += dtMs
-  if (i % 10 == 0 || i == benchCount) {
-    println(s"[BENCH] progress $i/$benchCount (last=${dtMs}ms)")
-  }
-}
-
-val totalSec = (System.nanoTime() - suiteStartNs) / 1e9
-val sorted = latenciesMs.sorted
-def pct(p: Double): Long = {
-  val idx = math.min(sorted.length - 1, math.max(0, math.ceil(p * sorted.length).toInt - 1))
-  sorted(idx)
-}
-
-val minMs = sorted.head
-val p50Ms = pct(0.50)
-val p95Ms = pct(0.95)
-val p99Ms = pct(0.99)
-val maxMs = sorted.last
-val avgMs = latenciesMs.sum.toDouble / latenciesMs.length
-val tps = benchCount.toDouble / totalSec
-
-// Optional traffic state snapshot (if traffic control is enabled)
-val syncIdOpt = participant1.synchronizers.list_connected().headOption.map(_.synchronizerId)
-val trafficSummary = syncIdOpt.flatMap { sid =>
-  scala.util.Try(participant1.traffic_control.traffic_state(sid)).toOption.map(_.toString)
-}.getOrElse("N/A (traffic control disabled on local memory synchronizer)")
-
-println(s"============================================================")
-println(s"[RESULT] Suite:      $suiteName")
-println(s"[RESULT] Keys:       ${activeSigningSpecs.mkString(", ")}")
-println(s"[RESULT] Pings:      $benchCount in ${f"$totalSec%.2f"}s (${f"$tps%.2f"} pings/sec)")
-println(s"[RESULT] Latency ms: min=$minMs | avg=${f"$avgMs%.1f"} | p50=$p50Ms | p95=$p95Ms | p99=$p99Ms | max=$maxMs")
-println(s"[RESULT] Traffic:    $trafficSummary")
-println(s"============================================================")
-
-// Export CSV
-Files.createDirectories(Paths.get(outDir))
-val csvFile = new File(s"$outDir/benchmark_$suiteName.csv")
-val pw = new PrintWriter(csvFile)
-try {
-  pw.println("suite,iteration,latency_ms,timestamp_utc")
-  latenciesMs.zipWithIndex.foreach { case (ms, idx) =>
-    pw.println(s"$suiteName,${idx + 1},$ms,${Instant.now()}")
-  }
-} finally {
-  pw.close()
-}
-
-val summaryFile = new File(s"$outDir/summary_$suiteName.txt")
-val spw = new PrintWriter(summaryFile)
-try {
-  spw.println(s"suite=$suiteName")
-  spw.println(s"keys=${activeSigningSpecs.mkString(";")}")
-  spw.println(s"pings=$benchCount")
-  spw.println(s"total_sec=${f"$totalSec%.3f"}")
-  spw.println(s"tps=${f"$tps%.3f"}")
-  spw.println(s"min_ms=$minMs")
-  spw.println(s"avg_ms=${f"$avgMs%.2f"}")
-  spw.println(s"p50_ms=$p50Ms")
-  spw.println(s"p95_ms=$p95Ms")
-  spw.println(s"p99_ms=$p99Ms")
-  spw.println(s"max_ms=$maxMs")
-} finally {
-  spw.close()
-}
-
-println(s"[BENCH] Saved CSV to ${csvFile.getPath}")
 nodes.local.stop()

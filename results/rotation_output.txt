@@ -1,0 +1,45 @@
+=== ROTATION TRANSCRIPT ===
+[2026-12-22T01:16:32.966445633Z] [ROTATION] Warmup ping OK (5348ms)
+[2026-12-22T01:16:33.021049871Z] [ROTATION][PHASE-0-BASELINE] participant1 synchronizer OwnerToKeyMapping signing keys (2):
+[2026-12-22T01:16:33.023928638Z]   - spec=EC-Curve25519, usage=[sequencer-auth+proof-of-ownership], fp=122083dac871a998f53630de5a22c6c41b01bc9f1b7b8cfc7aacb4e450126298582a, pubkeyBytes=44
+[2026-12-22T01:16:33.024274985Z]   - spec=EC-Curve25519, usage=[signing+proof-of-ownership], fp=12202259436f341bb85a8fc9757aaa0fee053e69b9e3fd17d1792fd4513007ce5f8c, pubkeyBytes=44
+[2026-12-22T01:16:36.865084106Z] [ROTATION][PHASE-1] Generating & adding ML-DSA-65 Protocol + SequencerAuthentication keys while pings run...
+[2026-12-22T01:16:38.371544451Z] [ROTATION][PHASE-1-DUAL-KEY] participant1 synchronizer OwnerToKeyMapping signing keys (4):
+[2026-12-22T01:16:38.371830695Z]   - spec=EC-Curve25519, usage=[sequencer-auth+proof-of-ownership], fp=122083dac871a998f53630de5a22c6c41b01bc9f1b7b8cfc7aacb4e450126298582a, pubkeyBytes=44
+[2026-12-22T01:16:38.371916545Z]   - spec=EC-Curve25519, usage=[signing+proof-of-ownership], fp=12202259436f341bb85a8fc9757aaa0fee053e69b9e3fd17d1792fd4513007ce5f8c, pubkeyBytes=44
+[2026-12-22T01:16:38.371995664Z]   - spec=ML-DSA-65, usage=[signing+proof-of-ownership], fp=1220dd3ccb9c4dd14c6acc04eee228eef7516ca619a22b7c083a4c0e7530e88d4c32, pubkeyBytes=1974
+[2026-12-22T01:16:38.372075512Z]   - spec=ML-DSA-65, usage=[sequencer-auth+proof-of-ownership], fp=12206c660d0cbb928aae99483d7aa0743de743f23746993c7274b2c7162639fd538e, pubkeyBytes=1974
+[2026-12-22T01:16:42.576298403Z] [ROTATION][PHASE-2] Removing legacy EC-Curve25519 Protocol + SequencerAuth keys while pings run...
+[2026-12-22T01:16:44.008711840Z] [ROTATION][PHASE-2-MLDSA65-ONLY] participant1 synchronizer OwnerToKeyMapping signing keys (2):
+[2026-12-22T01:16:44.008971836Z]   - spec=ML-DSA-65, usage=[signing+proof-of-ownership], fp=1220dd3ccb9c4dd14c6acc04eee228eef7516ca619a22b7c083a4c0e7530e88d4c32, pubkeyBytes=1974
+[2026-12-22T01:16:44.009059630Z]   - spec=ML-DSA-65, usage=[sequencer-auth+proof-of-ownership], fp=12206c660d0cbb928aae99483d7aa0743de743f23746993c7274b2c7162639fd538e, pubkeyBytes=1974
+[2026-12-22T01:16:49.015362777Z] [ROTATION][PHASE-3A-ROLLBACK] Re-adding legacy EC-Curve25519 keys while pings run...
+[2026-12-22T01:16:50.190308962Z] [ROTATION][PHASE-3A-ROLLBACK-DUAL-KEY] participant1 synchronizer OwnerToKeyMapping signing keys (4):
+[2026-12-22T01:16:50.191090732Z]   - spec=ML-DSA-65, usage=[signing+proof-of-ownership], fp=1220dd3ccb9c4dd14c6acc04eee228eef7516ca619a22b7c083a4c0e7530e88d4c32, pubkeyBytes=1974
+[2026-12-22T01:16:50.191236394Z]   - spec=ML-DSA-65, usage=[sequencer-auth+proof-of-ownership], fp=12206c660d0cbb928aae99483d7aa0743de743f23746993c7274b2c7162639fd538e, pubkeyBytes=1974
+[2026-12-22T01:16:50.191340408Z]   - spec=EC-Curve25519, usage=[signing+proof-of-ownership], fp=12202259436f341bb85a8fc9757aaa0fee053e69b9e3fd17d1792fd4513007ce5f8c, pubkeyBytes=44
+[2026-12-22T01:16:50.191802070Z]   - spec=EC-Curve25519, usage=[sequencer-auth+proof-of-ownership], fp=122083dac871a998f53630de5a22c6c41b01bc9f1b7b8cfc7aacb4e450126298582a, pubkeyBytes=44
+[2026-12-22T01:16:52.798164264Z] [ROTATION][PHASE-3B-ROLLBACK] Removing ML-DSA-65 keys while pings run...
+[2026-12-22T01:16:54.233666687Z] [ROTATION][PHASE-3B-ROLLBACK-COMPLETE] participant1 synchronizer OwnerToKeyMapping signing keys (2):
+[2026-12-22T01:16:54.233975133Z]   - spec=EC-Curve25519, usage=[signing+proof-of-ownership], fp=12202259436f341bb85a8fc9757aaa0fee053e69b9e3fd17d1792fd4513007ce5f8c, pubkeyBytes=44
+[2026-12-22T01:16:54.234057768Z]   - spec=EC-Curve25519, usage=[sequencer-auth+proof-of-ownership], fp=122083dac871a998f53630de5a22c6c41b01bc9f1b7b8cfc7aacb4e450126298582a, pubkeyBytes=44
+[2026-12-22T01:16:59.185975562Z] ============================================================
+[2026-12-22T01:16:59.186132686Z] [ROTATION] Continuous background pings summary: attempted=13, succeeded=13, failed=0
+[2026-12-22T01:16:59.186259092Z] [ROTATION] ParticipantId preserved: PAR::participant1::1220fb24ae7c...
+[2026-12-22T01:16:59.186287465Z] [ROTATION] Scope note: OwnerToKeyMapping (Protocol + SequencerAuth) only; root namespace key unchanged.
+[2026-12-22T01:16:59.186308884Z] ============================================================
+
+=== CONTINUOUS BACKGROUND PING LOG ===
+ping #1 | phase=PHASE-0-BASELINE | status=OK | duration_ms=1880 | reported_ms=1868 | ts=2026-12-22T01:16:32.968905386Z
+ping #2 | phase=PHASE-0-BASELINE | status=OK | duration_ms=1949 | reported_ms=1942 | ts=2026-12-22T01:16:34.850051221Z
+ping #3 | phase=PHASE-0-BASELINE | status=OK | duration_ms=1958 | reported_ms=1952 | ts=2026-12-22T01:16:36.799759535Z
+ping #4 | phase=PHASE-1-DUAL-KEY-ACTIVE | status=OK | duration_ms=1865 | reported_ms=1853 | ts=2026-12-22T01:16:38.758711444Z
+ping #5 | phase=PHASE-1-DUAL-KEY-ACTIVE | status=OK | duration_ms=1917 | reported_ms=1908 | ts=2026-12-22T01:16:40.624486937Z
+ping #6 | phase=PHASE-1-DUAL-KEY-ACTIVE | status=OK | duration_ms=2566 | reported_ms=2560 | ts=2026-12-22T01:16:42.541695539Z
+ping #7 | phase=PHASE-2-MLDSA65-ONLY-ACTIVE | status=OK | duration_ms=1890 | reported_ms=1883 | ts=2026-12-22T01:16:45.108163339Z
+ping #8 | phase=PHASE-2-MLDSA65-ONLY-ACTIVE | status=OK | duration_ms=1948 | reported_ms=1939 | ts=2026-12-22T01:16:46.998349476Z
+ping #9 | phase=PHASE-2-MLDSA65-ONLY-ACTIVE | status=OK | duration_ms=1914 | reported_ms=1904 | ts=2026-12-22T01:16:48.946440699Z
+ping #10 | phase=PHASE-3A-ROLLBACK-DUAL-KEY-ACTIVE | status=OK | duration_ms=1897 | reported_ms=1891 | ts=2026-12-22T01:16:50.860830291Z
+ping #11 | phase=PHASE-3A-ROLLBACK-DUAL-KEY-ACTIVE | status=OK | duration_ms=2587 | reported_ms=2580 | ts=2026-12-22T01:16:52.758325883Z
+ping #12 | phase=PHASE-3B-ROLLBACK-COMPLETE | status=OK | duration_ms=1898 | reported_ms=1889 | ts=2026-12-22T01:16:55.345659181Z
+ping #13 | phase=PHASE-3B-ROLLBACK-COMPLETE | status=OK | duration_ms=1941 | reported_ms=1934 | ts=2026-12-22T01:16:57.243883346Z

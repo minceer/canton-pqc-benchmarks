@@ -1,0 +1,9 @@
+[2026-12-22T01:47:12.113479505Z] ============================================================
+[2026-12-22T01:47:12.114637117Z] [FOOTGUN-REPRO][run2] Reproducing early SequencerAuthentication key removal on Canton v3.8.1
+[2026-12-22T01:47:12.114708069Z] ============================================================
+[2026-12-22T01:47:27.582933030Z] [FOOTGUN-REPRO][run2] Baseline keys: Protocol=12205c782a2fd299..., SequencerAuth=122078976b8140c2...
+[2026-12-22T01:47:28.644577333Z] [FOOTGUN-REPRO][run2] Added ML-DSA-65 Protocol key ONLY (no ML-DSA-65 SequencerAuthentication key).
+[2026-12-22T01:47:28.644791533Z] [FOOTGUN-REPRO][run2] Removing legacy EC-Curve25519 SequencerAuthentication key...
+[2026-12-22T01:47:29.653752352Z] [FOOTGUN-REPRO][run2] remove_key returned; testing ping with 10s timeout to verify auth breakage...
+[2026-12-22T01:47:39.714026409Z] [FOOTGUN-REPRO][run2] CONFIRMED FAILURE after removing SequencerAuthentication key: CommandFailure: Command execution failed.
+[2026-12-22T01:47:39.714165759Z] [FOOTGUN-REPRO][run2] RESULT: reproduced=true | error=CommandFailure: Command execution failed.

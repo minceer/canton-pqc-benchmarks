@@ -1,0 +1,151 @@
+// Canton v3.8.1 In-Process JCE / Bouncy Castle 1.87 Crypto Primitive Benchmark
+// Benchmarks Ed25519 vs ECDSA-P256 vs ML-DSA-65 using Canton's exact bundled BouncyCastle provider.
+// Methodology: 200 warmup ops + 3 interleaved rounds x 500 ops = 1,500 samples per algorithm
+// (alternating order per round to avoid JVM JIT/GC ordering bias).
+
+import java.io.{File, PrintWriter}
+import java.nio.file.{Files, Paths}
+import java.security.{KeyPairGenerator, SecureRandom, Signature}
+import java.security.spec.ECGenParameterSpec
+import java.time.Instant
+import com.digitalasset.canton.crypto.provider.jce.JceSecurityProvider
+import org.bouncycastle.jcajce.spec.MLDSAParameterSpec
+
+val provider = JceSecurityProvider.bouncyCastleProvider
+val outDir = sys.env.getOrElse("BENCH_OUT_DIR", "results")
+val warmupOps = sys.env.getOrElse("CRYPTO_WARMUP", "200").toInt
+val opsPerRound = sys.env.getOrElse("CRYPTO_OPS_PER_ROUND", "500").toInt
+val keygenSamples = sys.env.getOrElse("CRYPTO_KEYGEN_SAMPLES", "100").toInt
+
+val rng = new SecureRandom()
+val payload = new Array[Byte](256) // Representative Canton confirmation hash / envelope digest
+rng.nextBytes(payload)
+
+case class AlgoCfg(name: String, keyGenAlgo: String, sigAlgo: String, initKpg: KeyPairGenerator => Unit)
+
+val algos = Map(
+  "Ed25519" -> AlgoCfg("Ed25519", "Ed25519", "Ed25519", _ => ()),
+  "ECDSA-P256" -> AlgoCfg("ECDSA-P256", "EC", "SHA256withECDSA", _.initialize(new ECGenParameterSpec("secp256r1"), rng)),
+  "ML-DSA-65" -> AlgoCfg("ML-DSA-65", "MLDSA", "ML-DSA-65", _.initialize(MLDSAParameterSpec.ml_dsa_65, rng)),
+)
+
+case class Sample(algo: String, op: String, round: Int, iter: Int, micros: Double, tsUtc: String)
+
+val samples = scala.collection.mutable.ArrayBuffer.empty[Sample]
+val keySizes = scala.collection.mutable.Map.empty[String, (Int, Int)] // algo -> (pubKeyBytes, sigBytes)
+
+println("============================================================")
+println(s"[CRYPTO-BENCH] Provider: ${provider.getName} v${provider.getVersionStr} | JVM: ${System.getProperty("java.version")}")
+println(s"[CRYPTO-BENCH] Warmup=$warmupOps | Interleaved rounds=3 x $opsPerRound = ${3 * opsPerRound} samples/algo | KeyGen=$keygenSamples")
+println("============================================================")
+
+// Pre-generate keypairs & measure keygen
+val keyPairs = algos.map { case (name, cfg) =>
+  val kpg = KeyPairGenerator.getInstance(cfg.keyGenAlgo, provider)
+  cfg.initKpg(kpg)
+  // Warmup keygen
+  (1 to 20).foreach(_ => kpg.generateKeyPair())
+  var lastKp = kpg.generateKeyPair()
+  (1 to keygenSamples).foreach { i =>
+    val t0 = System.nanoTime()
+    lastKp = kpg.generateKeyPair()
+    val us = (System.nanoTime() - t0) / 1000.0
+    samples += Sample(name, "keygen", 1, i, us, Instant.now().toString)
+  }
+  val signer = Signature.getInstance(cfg.sigAlgo, provider)
+  signer.initSign(lastKp.getPrivate, rng)
+  signer.update(payload)
+  val sig = signer.sign()
+  keySizes(name) = (lastKp.getPublic.getEncoded.length, sig.length)
+  name -> (lastKp, sig)
+}
+
+// Warmup sign & verify for all algorithms
+algos.foreach { case (name, cfg) =>
+  val (kp, _) = keyPairs(name)
+  val s = Signature.getInstance(cfg.sigAlgo, provider)
+  val v = Signature.getInstance(cfg.sigAlgo, provider)
+  (1 to warmupOps).foreach { _ =>
+    s.initSign(kp.getPrivate, rng); s.update(payload); val sig = s.sign()
+    v.initVerify(kp.getPublic); v.update(payload); require(v.verify(sig))
+  }
+}
+
+// 3 interleaved rounds with rotated algorithm order
+val roundOrders = Seq(
+  Seq("Ed25519", "ECDSA-P256", "ML-DSA-65"),
+  Seq("ML-DSA-65", "Ed25519", "ECDSA-P256"),
+  Seq("ECDSA-P256", "ML-DSA-65", "Ed25519"),
+)
+
+roundOrders.zipWithIndex.foreach { case (order, rIdx) =>
+  val round = rIdx + 1
+  println(s"[CRYPTO-BENCH] Running interleaved round $round/3: ${order.mkString(" -> ")}")
+  order.foreach { name =>
+    val cfg = algos(name)
+    val (kp, _) = keyPairs(name)
+    val signer = Signature.getInstance(cfg.sigAlgo, provider)
+    val verifier = Signature.getInstance(cfg.sigAlgo, provider)
+
+    (1 to opsPerRound).foreach { i =>
+      val ts1 = Instant.now().toString
+      val t0 = System.nanoTime()
+      signer.initSign(kp.getPrivate, rng)
+      signer.update(payload)
+      val sig = signer.sign()
+      val signUs = (System.nanoTime() - t0) / 1000.0
+      samples += Sample(name, "sign", round, i, signUs, ts1)
+
+      val ts2 = Instant.now().toString
+      val t1 = System.nanoTime()
+      verifier.initVerify(kp.getPublic)
+      verifier.update(payload)
+      val ok = verifier.verify(sig)
+      val verifyUs = (System.nanoTime() - t1) / 1000.0
+      require(ok, s"Signature verification failed for $name")
+      samples += Sample(name, "verify", round, i, verifyUs, ts2)
+    }
+  }
+}
+
+def stats(vals: Seq[Double]): (Double, Double, Double, Double, Double, Double, Double) = {
+  val s = vals.sorted.toIndexedSeq
+  def pct(p: Double): Double = s(math.min(s.length - 1, math.max(0, math.ceil(p * s.length).toInt - 1)))
+  val min = s.head
+  val max = s.last
+  val avg = s.sum / s.length
+  (min, avg, pct(0.50), pct(0.95), pct(0.99), max, if (min > 0) max / min else 0.0)
+}
+
+Files.createDirectories(Paths.get(outDir))
+val csvFile = new File(s"$outDir/crypto_primitives.csv")
+val pw = new PrintWriter(csvFile)
+try {
+  pw.println("algorithm,operation,round,iteration,latency_us,timestamp_utc")
+  samples.foreach { s =>
+    pw.println(s"${s.algo},${s.op},${s.round},${s.iter},${f"${s.micros}%.2f"},${s.tsUtc}")
+  }
+} finally { pw.close() }
+
+val sumFile = new File(s"$outDir/summary_crypto_primitives.txt")
+val spw = new PrintWriter(sumFile)
+try {
+  val header = s"provider=${provider.getName}-${provider.getVersionStr} | jvm=${System.getProperty("java.version")} | samples_per_algo=${3 * opsPerRound} | keygen_samples=$keygenSamples"
+  println("============================================================")
+  println(s"[CRYPTO-RESULT] $header")
+  spw.println(header)
+  Seq("Ed25519", "ECDSA-P256", "ML-DSA-65").foreach { name =>
+    val (pubB, sigB) = keySizes(name)
+    val lineMeta = s"$name | pubkey_spki_bytes=$pubB | signature_bytes=$sigB"
+    println(s"[CRYPTO-RESULT] $lineMeta")
+    spw.println(lineMeta)
+    Seq("keygen", "sign", "verify").foreach { op =>
+      val vs = samples.filter(s => s.algo == name && s.op == op).map(_.micros).toSeq
+      val (min, avg, p50, p95, p99, max, ratio) = stats(vs)
+      val row = f"  $op%-7s (n=${vs.size}%4d): min=$min%7.1fus | avg=$avg%7.1fus | p50=$p50%7.1fus | p95=$p95%7.1fus | p99=$p99%7.1fus | max=$max%8.1fus | max/min=$ratio%5.1fx"
+      println(row)
+      spw.println(row)
+    }
+  }
+  println("============================================================")
+} finally { spw.close() }

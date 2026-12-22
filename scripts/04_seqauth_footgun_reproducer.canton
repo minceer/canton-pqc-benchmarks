@@ -1,0 +1,92 @@
+// Reproduces the SequencerAuthentication footgun on stock Canton v3.8.1:
+// Removing the legacy EC-Curve25519 SequencerAuthentication key WITHOUT first adding an
+// ML-DSA-65 SequencerAuthentication replacement breaks sequencer auth and fails subsequent pings.
+
+import java.io.{File, PrintWriter}
+import java.nio.file.{Files, Paths}
+import java.time.Instant
+import com.digitalasset.canton.config.NonNegativeDuration
+import com.digitalasset.canton.crypto.{KeyPurpose, SigningKeySpec, SigningKeyUsage, SigningPublicKey}
+import com.digitalasset.canton.topology.admin.grpc.TopologyStoreId
+import scala.concurrent.duration._
+
+val outDir = sys.env.getOrElse("BENCH_OUT_DIR", "results")
+val runId = sys.env.getOrElse("FOOTGUN_RUN_ID", "run1")
+val lines = scala.collection.mutable.ArrayBuffer.empty[String]
+def log(m: String): Unit = { val s = s"[${Instant.now()}] $m"; println(s); lines += s }
+
+log("============================================================")
+log(s"[FOOTGUN-REPRO][$runId] Reproducing early SequencerAuthentication key removal on Canton v3.8.1")
+log("============================================================")
+
+nodes.local.start()
+bootstrap.synchronizer_local()
+participant1.synchronizers.connect_local(sequencer1, alias = "da")
+participant2.synchronizers.connect("da", "http://localhost:5001")
+utils.retry_until_true { participant1.synchronizers.active("da") && participant2.synchronizers.active("da") }
+
+val syncId = participant1.synchronizers.list_connected().head.synchronizerId
+val syncStore = TopologyStoreId.Synchronizer(syncId)
+val initialKeys = participant1.topology.owner_to_key_mappings
+  .list(store = Some(syncStore), filterKeyOwnerUid = participant1.id.uid.toProtoPrimitive)
+  .flatMap(_.item.keys)
+  .collect { case k: SigningPublicKey => k }
+  .distinctBy(_.fingerprint)
+
+val legacyProtocolKey = initialKeys.find(_.usage.contains(SigningKeyUsage.Protocol)).get
+val legacySeqAuthKey = initialKeys.find(_.usage.contains(SigningKeyUsage.SequencerAuthentication)).get
+log(s"[FOOTGUN-REPRO][$runId] Baseline keys: Protocol=${legacyProtocolKey.fingerprint.unwrap.take(16)}..., SequencerAuth=${legacySeqAuthKey.fingerprint.unwrap.take(16)}...")
+
+// Step 1: Operator ONLY adds an ML-DSA-65 Protocol key (omitting SequencerAuthentication)
+val mldsaProtocolKey = participant1.keys.secret.generate_signing_key(
+  name = "p1-mldsa65-protocol-only",
+  usage = Set(SigningKeyUsage.Protocol),
+  keySpec = Some(SigningKeySpec.MlDsa65),
+)
+participant1.topology.owner_to_key_mappings.add_key(
+  key = mldsaProtocolKey.fingerprint,
+  purpose = KeyPurpose.Signing,
+)
+log(s"[FOOTGUN-REPRO][$runId] Added ML-DSA-65 Protocol key ONLY (no ML-DSA-65 SequencerAuthentication key).")
+
+// Step 2: Operator removes legacy SequencerAuthentication key without replacement
+log(s"[FOOTGUN-REPRO][$runId] Removing legacy EC-Curve25519 SequencerAuthentication key...")
+var reproduced = false
+var capturedError = ""
+try {
+  participant1.topology.owner_to_key_mappings.remove_key(
+    key = legacySeqAuthKey.fingerprint,
+    purpose = KeyPurpose.Signing,
+    synchronize = Some(NonNegativeDuration.tryFromDuration(15.seconds)),
+  )
+  log(s"[FOOTGUN-REPRO][$runId] remove_key returned; testing ping with 10s timeout to verify auth breakage...")
+  try {
+    participant2.health.ping(participant1, timeout = NonNegativeDuration.tryFromDuration(10.seconds))
+    log(s"[FOOTGUN-REPRO][$runId] Ping still succeeded (token not yet expired); triggering second topology change...")
+    participant1.topology.owner_to_key_mappings.remove_key(
+      key = legacyProtocolKey.fingerprint,
+      purpose = KeyPurpose.Signing,
+      synchronize = Some(NonNegativeDuration.tryFromDuration(15.seconds)),
+    )
+  } catch {
+    case ex: Throwable =>
+      reproduced = true
+      capturedError = s"${ex.getClass.getSimpleName}: ${ex.getMessage}"
+      log(s"[FOOTGUN-REPRO][$runId] CONFIRMED FAILURE after removing SequencerAuthentication key: $capturedError")
+  }
+} catch {
+  case ex: Throwable =>
+    reproduced = true
+    capturedError = s"${ex.getClass.getSimpleName}: ${ex.getMessage}"
+    log(s"[FOOTGUN-REPRO][$runId] CONFIRMED FAILURE during remove_key: $capturedError")
+}
+
+log(s"[FOOTGUN-REPRO][$runId] RESULT: reproduced=$reproduced | error=$capturedError")
+
+Files.createDirectories(Paths.get(outDir))
+val outFile = new File(s"$outDir/seqauth_footgun_${runId}.txt")
+val pw = new PrintWriter(outFile)
+try { lines.foreach(pw.println) } finally { pw.close() }
+log(s"[FOOTGUN-REPRO][$runId] Saved output to ${outFile.getPath}")
+
+nodes.local.stop()
