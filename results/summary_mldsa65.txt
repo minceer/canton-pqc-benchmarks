@@ -1,0 +1,11 @@
+suite=mldsa65
+keys=ML-DSA-65(1220f1a4d3b0, 1974B);ML-DSA-65(1220484edadf, 1974B);ML-DSA-65(1220f1a4d3b0, 1974B);ML-DSA-65(1220484edadf, 1974B)
+pings=30
+total_sec=58.408
+tps=0.514
+min_ms=1893
+avg_ms=1946.33
+p50_ms=1916
+p95_ms=1986
+p99_ms=2729
+max_ms=2729

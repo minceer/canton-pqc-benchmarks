@@ -1,0 +1,119 @@
+// Canton v3.8.0 Benchmark Script (Ed25519 vs ML-DSA-65)
+// Invoked via: canton -c configs/<suite>.conf --bootstrap scripts/01_benchmark.canton --no-tty
+
+import java.io.{File, PrintWriter}
+import java.nio.file.{Files, Paths}
+import java.time.Instant
+
+val suiteName = sys.env.getOrElse("BENCH_SUITE", "unknown")
+val warmupCount = sys.env.getOrElse("WARMUP_PINGS", "5").toInt
+val benchCount = sys.env.getOrElse("BENCH_PINGS", "30").toInt
+val outDir = sys.env.getOrElse("BENCH_OUT_DIR", "results")
+
+println(s"============================================================")
+println(s"[BENCH] Starting Canton v3.8.0 suite=$suiteName (warmup=$warmupCount, pings=$benchCount)")
+println(s"============================================================")
+
+nodes.local.start()
+bootstrap.synchronizer_local()
+
+participant1.synchronizers.connect_local(sequencer1, alias = "da")
+participant2.synchronizers.connect("da", "http://localhost:5001")
+
+utils.retry_until_true {
+  participant1.synchronizers.active("da") && participant2.synchronizers.active("da")
+}
+
+// Inspect active participant1 signing keys
+val p1Mappings = participant1.topology.owner_to_key_mappings.list(
+  filterKeyOwnerUid = participant1.id.uid.toProtoPrimitive
+)
+val activeSigningSpecs = p1Mappings.flatMap(_.item.keys).collect {
+  case k: com.digitalasset.canton.crypto.SigningPublicKey =>
+    s"${k.keySpec.name}(${k.fingerprint.unwrap.take(12)}, ${k.toProtoV30.map(_.publicKey.size).getOrElse(-1)}B)"
+}
+println(s"[BENCH] participant1 active signing keys: ${activeSigningSpecs.mkString(", ")}")
+
+// Warmup phase
+println(s"[BENCH] Running $warmupCount warmup pings...")
+(1 to warmupCount).foreach { i =>
+  participant2.health.ping(participant1)
+}
+
+// Timed benchmark phase
+println(s"[BENCH] Running $benchCount timed pings...")
+val latenciesMs = scala.collection.mutable.ArrayBuffer.empty[Long]
+val suiteStartNs = System.nanoTime()
+
+(1 to benchCount).foreach { i =>
+  val t0 = System.nanoTime()
+  participant2.health.ping(participant1)
+  val dtMs = (System.nanoTime() - t0) / 1000000L
+  latenciesMs += dtMs
+  if (i % 10 == 0 || i == benchCount) {
+    println(s"[BENCH] progress $i/$benchCount (last=${dtMs}ms)")
+  }
+}
+
+val totalSec = (System.nanoTime() - suiteStartNs) / 1e9
+val sorted = latenciesMs.sorted
+def pct(p: Double): Long = {
+  val idx = math.min(sorted.length - 1, math.max(0, math.ceil(p * sorted.length).toInt - 1))
+  sorted(idx)
+}
+
+val minMs = sorted.head
+val p50Ms = pct(0.50)
+val p95Ms = pct(0.95)
+val p99Ms = pct(0.99)
+val maxMs = sorted.last
+val avgMs = latenciesMs.sum.toDouble / latenciesMs.length
+val tps = benchCount.toDouble / totalSec
+
+// Optional traffic state snapshot (if traffic control is enabled)
+val syncIdOpt = participant1.synchronizers.list_connected().headOption.map(_.synchronizerId)
+val trafficSummary = syncIdOpt.flatMap { sid =>
+  scala.util.Try(participant1.traffic_control.traffic_state(sid)).toOption.map(_.toString)
+}.getOrElse("N/A (traffic control disabled on local memory synchronizer)")
+
+println(s"============================================================")
+println(s"[RESULT] Suite:      $suiteName")
+println(s"[RESULT] Keys:       ${activeSigningSpecs.mkString(", ")}")
+println(s"[RESULT] Pings:      $benchCount in ${f"$totalSec%.2f"}s (${f"$tps%.2f"} pings/sec)")
+println(s"[RESULT] Latency ms: min=$minMs | avg=${f"$avgMs%.1f"} | p50=$p50Ms | p95=$p95Ms | p99=$p99Ms | max=$maxMs")
+println(s"[RESULT] Traffic:    $trafficSummary")
+println(s"============================================================")
+
+// Export CSV
+Files.createDirectories(Paths.get(outDir))
+val csvFile = new File(s"$outDir/benchmark_$suiteName.csv")
+val pw = new PrintWriter(csvFile)
+try {
+  pw.println("suite,iteration,latency_ms,timestamp_utc")
+  latenciesMs.zipWithIndex.foreach { case (ms, idx) =>
+    pw.println(s"$suiteName,${idx + 1},$ms,${Instant.now()}")
+  }
+} finally {
+  pw.close()
+}
+
+val summaryFile = new File(s"$outDir/summary_$suiteName.txt")
+val spw = new PrintWriter(summaryFile)
+try {
+  spw.println(s"suite=$suiteName")
+  spw.println(s"keys=${activeSigningSpecs.mkString(";")}")
+  spw.println(s"pings=$benchCount")
+  spw.println(s"total_sec=${f"$totalSec%.3f"}")
+  spw.println(s"tps=${f"$tps%.3f"}")
+  spw.println(s"min_ms=$minMs")
+  spw.println(s"avg_ms=${f"$avgMs%.2f"}")
+  spw.println(s"p50_ms=$p50Ms")
+  spw.println(s"p95_ms=$p95Ms")
+  spw.println(s"p99_ms=$p99Ms")
+  spw.println(s"max_ms=$maxMs")
+} finally {
+  spw.close()
+}
+
+println(s"[BENCH] Saved CSV to ${csvFile.getPath}")
+nodes.local.stop()

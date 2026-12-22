@@ -1,0 +1,6 @@
+canton-open-source-*/
+*.tar.gz
+*.zip
+log/
+*.log
+.DS_Store

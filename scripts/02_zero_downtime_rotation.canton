@@ -1,0 +1,156 @@
+// Canton Zero-Downtime Protocol & SequencerAuth Key Rotation + Rollback PoC (EC-Curve25519 <-> ML-DSA-65)
+// Scope note: Rotates OwnerToKeyMapping signing keys (both Protocol and SequencerAuthentication)
+// with dual-key coexistence & full rollback verification.
+// Root namespace key rotation is a separate protocol/SIG topic and is NOT modified here.
+
+import com.digitalasset.canton.crypto.{KeyPurpose, SigningKeySpec, SigningKeyUsage, SigningPublicKey}
+import com.digitalasset.canton.topology.admin.grpc.TopologyStoreId
+
+def printSigningKeys(stage: String, syncStore: TopologyStoreId): Seq[SigningPublicKey] = {
+  val mappings = participant1.topology.owner_to_key_mappings.list(
+    store = Some(syncStore),
+    filterKeyOwnerUid = participant1.id.uid.toProtoPrimitive,
+  )
+  val keys = mappings.flatMap(_.item.keys).collect { case k: SigningPublicKey => k }.distinctBy(_.fingerprint)
+  println(s"[ROTATION][$stage] participant1 synchronizer OwnerToKeyMapping signing keys (${keys.size}):")
+  keys.foreach { k =>
+    val usages = k.usage.map(_.toString).mkString("+")
+    println(s"  - spec=${k.keySpec.name}, usage=[$usages], fp=${k.fingerprint.unwrap}, pubkeyBytes=${k.toProtoV30.map(_.publicKey.size).getOrElse(-1)}")
+  }
+  keys
+}
+
+def verifyPings(stage: String, count: Int): Unit = {
+  (1 to count).foreach { i =>
+    val dur = participant2.health.ping(participant1)
+    println(s"[ROTATION][$stage] ping $i/$count OK (${dur.toMillis}ms)")
+  }
+}
+
+println("============================================================")
+println("[ROTATION] Starting Zero-Downtime Ed25519 -> ML-DSA-65 -> Rollback PoC")
+println("============================================================")
+
+nodes.local.start()
+bootstrap.synchronizer_local()
+
+participant1.synchronizers.connect_local(sequencer1, alias = "da")
+participant2.synchronizers.connect("da", "http://localhost:5001")
+
+utils.retry_until_true {
+  participant1.synchronizers.active("da") && participant2.synchronizers.active("da")
+}
+val syncId = participant1.synchronizers.list_connected().head.synchronizerId
+val syncStore = TopologyStoreId.Synchronizer(syncId)
+
+// Phase 0: Baseline classical Ed25519
+val initialKeys = printSigningKeys("PHASE-0-BASELINE", syncStore)
+val legacyProtocolKey = initialKeys
+  .find(k => k.keySpec == SigningKeySpec.EcCurve25519 && k.usage.contains(SigningKeyUsage.Protocol))
+  .getOrElse(throw new RuntimeException("Expected initial EC-Curve25519 Protocol signing key"))
+val legacySeqAuthKeyOpt = initialKeys
+  .find(k => k.keySpec == SigningKeySpec.EcCurve25519 && k.usage.contains(SigningKeyUsage.SequencerAuthentication))
+
+verifyPings("PHASE-0-BASELINE", 3)
+
+// Phase 1: Generate ML-DSA-65 Protocol (and SequencerAuthentication if present) keys & add to OwnerToKeyMapping
+println("[ROTATION][PHASE-1] Generating ML-DSA-65 Protocol signing key...")
+val mldsaProtocolKey = participant1.keys.secret.generate_signing_key(
+  name = "p1-mldsa65-protocol",
+  usage = Set(SigningKeyUsage.Protocol),
+  keySpec = Some(SigningKeySpec.MlDsa65),
+)
+println(s"[ROTATION][PHASE-1] Generated ML-DSA-65 Protocol key: fp=${mldsaProtocolKey.fingerprint.unwrap}, pubkeyBytes=${mldsaProtocolKey.toProtoV30.map(_.publicKey.size).getOrElse(-1)}")
+
+participant1.topology.owner_to_key_mappings.add_key(
+  key = mldsaProtocolKey.fingerprint,
+  purpose = KeyPurpose.Signing,
+)
+
+val mldsaSeqAuthKeyOpt = legacySeqAuthKeyOpt.map { _ =>
+  println("[ROTATION][PHASE-1] Generating ML-DSA-65 SequencerAuthentication signing key...")
+  val k = participant1.keys.secret.generate_signing_key(
+    name = "p1-mldsa65-seqauth",
+    usage = Set(SigningKeyUsage.SequencerAuthentication),
+    keySpec = Some(SigningKeySpec.MlDsa65),
+  )
+  println(s"[ROTATION][PHASE-1] Generated ML-DSA-65 SequencerAuth key: fp=${k.fingerprint.unwrap}, pubkeyBytes=${k.toProtoV30.map(_.publicKey.size).getOrElse(-1)}")
+  participant1.topology.owner_to_key_mappings.add_key(
+    key = k.fingerprint,
+    purpose = KeyPurpose.Signing,
+  )
+  k
+}
+
+val dualKeys = printSigningKeys("PHASE-1-DUAL-KEY", syncStore)
+require(
+  dualKeys.exists(_.keySpec == SigningKeySpec.MlDsa65) && dualKeys.exists(_.keySpec == SigningKeySpec.EcCurve25519),
+  "Expected both EC-Curve25519 and ML-DSA-65 keys active during dual-key coexistence phase"
+)
+verifyPings("PHASE-1-DUAL-KEY", 5)
+
+// Phase 2: Remove legacy EC-Curve25519 Protocol key (and SequencerAuth key, now safely replaced by ML-DSA-65)
+println("[ROTATION][PHASE-2] Removing legacy EC-Curve25519 Protocol key...")
+participant1.topology.owner_to_key_mappings.remove_key(
+  key = legacyProtocolKey.fingerprint,
+  purpose = KeyPurpose.Signing,
+)
+legacySeqAuthKeyOpt.foreach { oldSeqKey =>
+  println("[ROTATION][PHASE-2] Removing legacy EC-Curve25519 SequencerAuthentication key...")
+  participant1.topology.owner_to_key_mappings.remove_key(
+    key = oldSeqKey.fingerprint,
+    purpose = KeyPurpose.Signing,
+  )
+}
+
+val pqcOnlyKeys = printSigningKeys("PHASE-2-MLDSA65-ONLY", syncStore)
+require(
+  pqcOnlyKeys.nonEmpty && pqcOnlyKeys.forall(_.keySpec == SigningKeySpec.MlDsa65),
+  s"Expected only ML-DSA-65 signing keys after cutover, found: ${pqcOnlyKeys.map(_.keySpec.name)}"
+)
+verifyPings("PHASE-2-MLDSA65-ONLY", 5)
+
+// Phase 3: Full Rollback Drill (ML-DSA-65 -> Dual-Key -> EC-Curve25519)
+println("[ROTATION][PHASE-3A-ROLLBACK] Re-adding legacy EC-Curve25519 keys (dual-key coexistence)...")
+participant1.topology.owner_to_key_mappings.add_key(
+  key = legacyProtocolKey.fingerprint,
+  purpose = KeyPurpose.Signing,
+)
+legacySeqAuthKeyOpt.foreach { oldSeqKey =>
+  participant1.topology.owner_to_key_mappings.add_key(
+    key = oldSeqKey.fingerprint,
+    purpose = KeyPurpose.Signing,
+  )
+}
+val rollbackDualKeys = printSigningKeys("PHASE-3A-ROLLBACK-DUAL-KEY", syncStore)
+require(
+  rollbackDualKeys.exists(_.keySpec == SigningKeySpec.EcCurve25519) && rollbackDualKeys.exists(_.keySpec == SigningKeySpec.MlDsa65),
+  "Expected both EC-Curve25519 and ML-DSA-65 active during rollback dual-key phase"
+)
+verifyPings("PHASE-3A-ROLLBACK-DUAL-KEY", 3)
+
+println("[ROTATION][PHASE-3B-ROLLBACK] Removing ML-DSA-65 keys to complete rollback to EC-Curve25519...")
+participant1.topology.owner_to_key_mappings.remove_key(
+  key = mldsaProtocolKey.fingerprint,
+  purpose = KeyPurpose.Signing,
+)
+mldsaSeqAuthKeyOpt.foreach { pqcSeqKey =>
+  participant1.topology.owner_to_key_mappings.remove_key(
+    key = pqcSeqKey.fingerprint,
+    purpose = KeyPurpose.Signing,
+  )
+}
+val rolledBackKeys = printSigningKeys("PHASE-3B-ROLLBACK-COMPLETE", syncStore)
+require(
+  rolledBackKeys.nonEmpty && rolledBackKeys.forall(_.keySpec == SigningKeySpec.EcCurve25519),
+  s"Expected only EC-Curve25519 keys after rollback, found: ${rolledBackKeys.map(_.keySpec.name)}"
+)
+verifyPings("PHASE-3B-ROLLBACK-COMPLETE", 3)
+
+println("============================================================")
+println("[ROTATION] SUCCESS: Zero-downtime Ed25519 -> Dual-Key -> ML-DSA-65 -> Rollback verified with 0 failed pings!")
+println(s"[ROTATION] ParticipantId preserved: ${participant1.id}")
+println("[ROTATION] Scope note: OwnerToKeyMapping (Protocol + SequencerAuth) only; root namespace key unchanged.")
+println("============================================================")
+
+nodes.local.stop()
